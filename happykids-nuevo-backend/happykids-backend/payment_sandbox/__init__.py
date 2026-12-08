@@ -1,0 +1,1 @@
+"""Simulador externo de pasarela de pago para Happy Kids."""

@@ -1,0 +1,375 @@
+name: happykids
+
+x-app-image: &app-image
+  build:
+    context: .
+    dockerfile: Dockerfile
+  image: happykids/backend:2.0
+
+x-backend-service: &backend-service
+  <<: *app-image
+  restart: unless-stopped
+  depends_on:
+    vault-init:
+      condition: service_completed_successfully
+    mongo-init:
+      condition: service_completed_successfully
+
+services:
+  mongo:
+    image: mongo:7.0
+    restart: unless-stopped
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_ROOT_USER:-hk_root}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD:?Ejecuta setup primero}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >
+        mkdir -p /data/key &&
+        if [ ! -f /data/key/mongo.key ]; then openssl rand -base64 756 > /data/key/mongo.key; fi &&
+        chmod 400 /data/key/mongo.key &&
+        chown 999:999 /data/key/mongo.key &&
+        exec docker-entrypoint.sh mongod --replSet rs0 --bind_ip_all --keyFile /data/key/mongo.key
+    volumes:
+      - mongo_data:/data/db
+      - mongo_key:/data/key
+    networks:
+      - data_net
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "mongosh",
+          "--quiet",
+          "--eval",
+          "const h = db.hello(); if (!h.ok || (h.setName !== 'rs0' && h.isreplicaset !== true && !(h.info && h.info.indexOf('replica set') !== -1))) quit(1);"
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 25
+      start_period: 10s
+
+  mongo-init:
+    <<: *app-image
+    user: "0:0"
+    command: ["python", "/app/infra/mongo/init_rs.py"]
+    environment:
+      MONGO_HOST: mongo
+      MONGO_PORT: "27017"
+      MONGO_ROOT_USER: ${MONGO_ROOT_USER:-hk_root}
+      MONGO_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD:?Ejecuta setup primero}
+      DB_SECRETS_FILE: /run/seed/db_secrets.json
+    volumes:
+      - ./.runtime/seed:/run/seed:ro
+    depends_on:
+      mongo:
+        condition: service_healthy
+    networks:
+      - data_net
+    restart: "no"
+
+  vault:
+    image: hashicorp/vault:1.18
+    restart: unless-stopped
+    environment:
+      VAULT_DEV_ROOT_TOKEN_ID: ${VAULT_DEV_ROOT_TOKEN:?Ejecuta setup primero}
+      VAULT_DEV_LISTEN_ADDRESS: 0.0.0.0:8200
+      VAULT_ADDR: http://127.0.0.1:8200
+      SKIP_SETCAP: "true"
+      HOME: /tmp
+    command: ["server", "-dev", "-dev-listen-address=0.0.0.0:8200"]
+    networks:
+      - backend_net
+    healthcheck:
+      test: ["CMD-SHELL", "vault status >/dev/null 2>&1 || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+      start_period: 5s
+
+  vault-init:
+    <<: *app-image
+    user: "0:0"
+    command: ["python", "/app/infra/vault/vault_init.py"]
+    environment:
+      VAULT_ADDR: http://vault:8200
+      VAULT_DEV_ROOT_TOKEN: ${VAULT_DEV_ROOT_TOKEN:?Ejecuta setup primero}
+      MONGO_HOST: mongo
+      MONGO_PORT: "27017"
+      DB_SECRETS_FILE: /run/seed/db_secrets.json
+      VAULT_CREDS_OUT: /out/vault
+    volumes:
+      - ./.runtime/seed:/run/seed:ro
+      - ./.runtime/vault:/out/vault
+    depends_on:
+      vault:
+        condition: service_healthy
+      mongo-init:
+        condition: service_completed_successfully
+    networks:
+      - backend_net
+    restart: "no"
+
+  auth_service:
+    <<: *backend-service
+    command: ["uvicorn", "auth_service.main:app", "--host", "0.0.0.0", "--port", "8100"]
+    environment:
+      SERVICE_NAME: auth_service
+      PORT: "8100"
+      VAULT_ADDR: http://vault:8200
+      VAULT_SECRET_PATH: happykids/auth
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    volumes:
+      - ./.runtime/vault/auth:/run/vault:ro
+    networks:
+      - backend_net
+      - data_net
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8100/health', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  clients_service:
+    <<: *backend-service
+    command: ["uvicorn", "clients_service.main:app", "--host", "0.0.0.0", "--port", "8005"]
+    environment:
+      SERVICE_NAME: clients_service
+      PORT: "8005"
+      VAULT_ADDR: http://vault:8200
+      VAULT_SECRET_PATH: happykids/clients
+      AUTH_URL: http://auth_service:8100
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    volumes:
+      - ./.runtime/vault/clients:/run/vault:ro
+    depends_on:
+      vault-init:
+        condition: service_completed_successfully
+      mongo-init:
+        condition: service_completed_successfully
+      auth_service:
+        condition: service_healthy
+    networks:
+      - backend_net
+      - data_net
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8005/health', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  inventory_service:
+    <<: *backend-service
+    command: ["uvicorn", "inventory_service.main:app", "--host", "0.0.0.0", "--port", "8001"]
+    environment:
+      SERVICE_NAME: inventory_service
+      PORT: "8001"
+      VAULT_ADDR: http://vault:8200
+      VAULT_SECRET_PATH: happykids/inventory
+      AUTH_URL: http://auth_service:8100
+      ORDERS_URL: http://orders_service:8002
+      RESERVATION_SWEEP_SECONDS: "15"
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    volumes:
+      - ./.runtime/vault/inventory:/run/vault:ro
+    depends_on:
+      vault-init:
+        condition: service_completed_successfully
+      mongo-init:
+        condition: service_completed_successfully
+      auth_service:
+        condition: service_healthy
+    networks:
+      - backend_net
+      - data_net
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  orders_service:
+    <<: *backend-service
+    command: ["uvicorn", "orders_service.main:app", "--host", "0.0.0.0", "--port", "8002"]
+    environment:
+      SERVICE_NAME: orders_service
+      PORT: "8002"
+      VAULT_ADDR: http://vault:8200
+      VAULT_SECRET_PATH: happykids/orders
+      AUTH_URL: http://auth_service:8100
+      CLIENTS_URL: http://clients_service:8005
+      INVENTORY_URL: http://inventory_service:8001
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    volumes:
+      - ./.runtime/vault/orders:/run/vault:ro
+    depends_on:
+      vault-init:
+        condition: service_completed_successfully
+      mongo-init:
+        condition: service_completed_successfully
+      auth_service:
+        condition: service_healthy
+      inventory_service:
+        condition: service_healthy
+      clients_service:
+        condition: service_healthy
+    networks:
+      - backend_net
+      - data_net
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8002/health', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  payments_service:
+    <<: *backend-service
+    command: ["uvicorn", "payments_service.main:app", "--host", "0.0.0.0", "--port", "8003"]
+    environment:
+      SERVICE_NAME: payments_service
+      PORT: "8003"
+      VAULT_ADDR: http://vault:8200
+      VAULT_SECRET_PATH: happykids/payments
+      AUTH_URL: http://auth_service:8100
+      ORDERS_URL: http://orders_service:8002
+      SANDBOX_URL: http://payment_sandbox:8090
+      OUTBOX_SWEEP_SECONDS: "10"
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    volumes:
+      - ./.runtime/vault/payments:/run/vault:ro
+    depends_on:
+      vault-init:
+        condition: service_completed_successfully
+      mongo-init:
+        condition: service_completed_successfully
+      auth_service:
+        condition: service_healthy
+      orders_service:
+        condition: service_healthy
+    networks:
+      - backend_net
+      - data_net
+      - sandbox_net
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8003/health', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  graphql_gateway:
+    <<: *backend-service
+    command: ["uvicorn", "graphql_gateway.main:app", "--host", "0.0.0.0", "--port", "8004"]
+    environment:
+      SERVICE_NAME: graphql_gateway
+      PORT: "8004"
+      VAULT_ADDR: http://vault:8200
+      VAULT_SECRET_PATH: happykids/graphql
+      AUTH_URL: http://auth_service:8100
+      INVENTORY_URL: http://inventory_service:8001
+      ORDERS_URL: http://orders_service:8002
+      PAYMENTS_URL: http://payments_service:8003
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    volumes:
+      - ./.runtime/vault/graphql:/run/vault:ro
+    depends_on:
+      vault-init:
+        condition: service_completed_successfully
+      auth_service:
+        condition: service_healthy
+    networks:
+      - backend_net
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8004/health', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  payment_sandbox:
+    <<: *backend-service
+    command: ["uvicorn", "payment_sandbox.main:app", "--host", "0.0.0.0", "--port", "8090"]
+    environment:
+      SERVICE_NAME: payment_sandbox
+      PORT: "8090"
+      VAULT_ADDR: http://vault:8200
+      VAULT_SECRET_PATH: happykids/sandbox
+      GATEWAY_WEBHOOK_URL: http://api_gateway:8000/api/v1/payments/webhooks/provider
+      SANDBOX_PUBLIC_URL: http://localhost:${SANDBOX_HOST_PORT:-8090}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    volumes:
+      - ./.runtime/vault/sandbox:/run/vault:ro
+    ports:
+      - "127.0.0.1:${SANDBOX_HOST_PORT:-8090}:8090"
+    networks:
+      - sandbox_net
+      - backend_net
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/health', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  api_gateway:
+    <<: *backend-service
+    command: ["uvicorn", "api_gateway.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    environment:
+      SERVICE_NAME: api_gateway
+      PORT: "8000"
+      VAULT_ADDR: http://vault:8200
+      VAULT_SECRET_PATH: happykids/gateway
+      AUTH_URL: http://auth_service:8100
+      CLIENTS_URL: http://clients_service:8005
+      INVENTORY_URL: http://inventory_service:8001
+      ORDERS_URL: http://orders_service:8002
+      PAYMENTS_URL: http://payments_service:8003
+      GRAPHQL_URL: http://graphql_gateway:8004
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    volumes:
+      - ./.runtime/vault/gateway:/run/vault:ro
+    ports:
+      - "${API_GATEWAY_PORT:-8000}:8000"
+    depends_on:
+      auth_service: { condition: service_healthy }
+      clients_service: { condition: service_healthy }
+      inventory_service: { condition: service_healthy }
+      orders_service: { condition: service_healthy }
+      payments_service: { condition: service_healthy }
+      graphql_gateway: { condition: service_healthy }
+      payment_sandbox: { condition: service_healthy }
+    networks:
+      - edge_net
+      - backend_net
+      - sandbox_net
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  seed:
+    <<: *app-image
+    profiles: ["tools"]
+    command: ["python", "/app/scripts/seed.py"]
+    environment:
+      MONGO_HOST: mongo
+      MONGO_PORT: "27017"
+      DB_SECRETS_FILE: /run/seed/db_secrets.json
+    volumes:
+      - ./.runtime/seed:/run/seed
+    depends_on:
+      mongo-init:
+        condition: service_completed_successfully
+    networks:
+      - data_net
+    restart: "no"
+
+networks:
+  edge_net: {}
+  backend_net:
+    internal: true
+  data_net:
+    internal: true
+  sandbox_net: {}
+
+volumes:
+  mongo_data: {}
+  mongo_key: {}
